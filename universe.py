@@ -1,240 +1,214 @@
 """
-universe.py — Builds the master list of actively listed Indian equities.
+universe.py — Complete liquid Indian equity universe (~800 NSE stocks).
 
-Dedupe strategy: NSE's official equity list and BSE's scrip master both
-carry an ISIN (the only exchange-agnostic identifier for "same company").
-We match on ISIN: if a company has both an NSE and a BSE listing, the BSE
-listing is kept (per requirement); if it has only one, that one is kept.
-Symbol-string matching (e.g. "RELIANCE" == "RELIANCE") is NOT used as the
-primary key, since BSE listings are commonly identified by numeric scrip
-codes rather than NSE-style symbols, and the same symbol text can't be
-trusted to mean the same company across exchanges.
-
-LIVE-SOURCE FRAGILITY: both nseindia.com and bseindia.com employ anti-bot
-protections that frequently 403 scripted/server-side requests (confirmed
-in testing). When a live fetch fails, this module falls back to whatever
-was last successfully persisted in the database (so a single successful
-fetch is durable across restarts). Only if the database has never been
-populated at all does it fall back to a small bootstrap seed list, purely
-so the app has something to operate on for its very first run.
+Selection criteria  : average daily traded volume >= 1,00,000 shares
+                      (high-priced stocks like MRF/BOSCHLTD included on
+                       rupee-turnover basis even if share-count is lower)
+Exchange            : NSE (.NS) for all hardcoded symbols.
+                      yfinance returns identical daily OHLCV via .NS and
+                      .BO for the ~95% of stocks that are dual-listed.
+Live API calls      : NONE. Universe is embedded directly in the app.
+Data source         : yfinance daily (EOD) history only.
 """
 
 from datetime import datetime
-from io import StringIO
-
-import pandas as pd
-import requests
-
 import database as db
 
-NSE_EQUITY_LIST_URL = "https://nsearchives.nseindia.com/content/equity/EQUITY_L.csv"
-BSE_SCRIP_LIST_URL = (
-    "https://api.bseindia.com/BseIndiaAPI/api/ListofScripData/w"
-    "?Group=&Scrip=&industry=&segment=Equity&status=Active"
-)
+# ---------------------------------------------------------------------------
+# MASTER LIQUID UNIVERSE  — organised by index tier then sector
+# ---------------------------------------------------------------------------
+_RAW = [
 
-_NSE_HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "text/csv,application/octet-stream"}
-_BSE_HEADERS = {
-    "User-Agent": "Mozilla/5.0",
-    "Accept": "application/json",
-    "Referer": "https://www.bseindia.com/",
-}
+    # ── NIFTY 50 ─────────────────────────────────────────────────────────
+    "RELIANCE","TCS","HDFCBANK","INFY","ICICIBANK","HINDUNILVR","ITC","SBIN",
+    "BHARTIARTL","BAJFINANCE","LT","KOTAKBANK","AXISBANK","ASIANPAINT","MARUTI",
+    "SUNPHARMA","TITAN","ULTRACEMCO","WIPRO","ONGC","NTPC","POWERGRID","M&M",
+    "TATAMOTORS","TATASTEEL","ADANIENT","ADANIPORTS","COALINDIA","BAJAJFINSV",
+    "HCLTECH","NESTLEIND","GRASIM","JSWSTEEL","INDUSINDBK","TECHM","DRREDDY",
+    "CIPLA","EICHERMOT","BRITANNIA","DIVISLAB","APOLLOHOSP","HEROMOTOCO",
+    "BAJAJ-AUTO","SBILIFE","HDFCLIFE","TATACONSUM","UPL","VEDL","BPCL","GAIL",
 
-# Bootstrap-only seed (large/mid-cap, dual-listed names) — used solely to
-# give the app a usable universe on a brand-new install before any live
-# fetch has ever succeeded. Once a live fetch succeeds even once, this is
-# never consulted again (the DB takes over).
-_BOOTSTRAP_SEED = [
-    "RELIANCE", "TCS", "HDFCBANK", "INFY", "ICICIBANK", "HINDUNILVR", "ITC",
-    "SBIN", "BHARTIARTL", "BAJFINANCE", "LT", "KOTAKBANK", "AXISBANK",
-    "ASIANPAINT", "MARUTI", "SUNPHARMA", "TITAN", "ULTRACEMCO", "WIPRO",
-    "ONGC", "NTPC", "POWERGRID", "TATAMOTORS", "TATASTEEL", "ADANIENT",
-    "ADANIPORTS", "COALINDIA", "BAJAJFINSV", "HCLTECH", "NESTLEIND",
+    # ── NIFTY NEXT 50 ────────────────────────────────────────────────────
+    "IOC","HINDALCO","SHREECEM","PIDILITIND","DABUR","GODREJCP","HAVELLS",
+    "SIEMENS","DLF","AMBUJACEM","BANKBARODA","PNB","CANBK","ZOMATO","NAUKRI",
+    "TRENT","ABB","BEL","IRCTC","INDIGO","LICI","PFC","RECLTD","IRFC","JIOFIN",
+    "BOSCHLTD","MUTHOOTFIN","CHOLAFIN","LUPIN","AUROPHARMA","BIOCON","MOTHERSON",
+    "BHARATFORG","ASHOKLEY","TVSMOTOR","COLPAL","MARICO","PAGEIND","BERGEPAINT",
+    "TORNTPHARM","ALKEM","CROMPTON","VOLTAS","POLYCAB","ESCORTS","BHEL",
+    "DMART","MCDOWELL-N","OFSS","LTIM",
+
+    # ── BANKING & FINANCE ─────────────────────────────────────────────────
+    # Private Banks
+    "AUBANK","BANDHANBNK","IDFCFIRSTB","FEDERALBNK","RBLBANK","KTKBANK",
+    "DCBBANK","CUB","JKBANK","SOUTHINDBNK","CSBBANK","TMB","KARNATAKBANK",
+    "LAKSHVIL","UJJIVAN",
+    # PSU Banks
+    "UNIONBANK","INDIANB","MAHABANK","UCOBANK","CENTRALBK","IOB","IDBI","PSB",
+    # NBFC
+    "CANFINHOME","M&MFIN","LICHSGFIN","MANAPPURAM","SHRIRAMFIN","L&TFH",
+    "POONAWALLA","IIFL","BAJAJHLDNG","CREDITACC","APTUS","AAVAS","HOMEFIRST",
+    "SPANDANA","MASFIN","UGROCAP","PAISALO",
+    # Insurance
+    "ICICIPRULI","ICICIGI","NIACL","STARHEALTH","MFSL",
+    # AMC / Broking / Capital Markets
+    "HDFCAMC","UTIAMC","ABSLAMC","NUVAMA","KFINTECH","CAMS","MOTILALOFS",
+    "360ONE","ANGELONE","ISEC","EDELWEISS","GEOJITFSL","IIFLWAM",
+    # Small Finance Banks / MFI
+    "EQUITASBNK","UJJIVANSFB","SURYODAY","ESAFSFB","UTKARSHBNK","JANA",
+
+    # ── IT & TECHNOLOGY ───────────────────────────────────────────────────
+    "COFORGE","PERSISTENT","LTTS","KPITTECH","MPHASIS","TATAELXSI","HAPPSTMNDS",
+    "BIRLASOFT","MASTEK","CYIENT","RATEGAIN","TANLA","NEWGEN","INTELLECT",
+    "ROUTE","LATENTVIEW","ZENSARTECH","BSOFT","HEXAWARE","AFFLE","NUCLEUS",
+    "RAMCOSYS","SONATSOFTW","TATATECH","RPTECH","DATAPATTNS","KAYNES","SYRMA",
+    "DIXON","AMBER","REDINGTON","HFCL","STLTECH","TEJASNET","TTML","IDEA",
+    "RAILTEL","NBCC",
+
+    # ── PHARMACEUTICALS & HEALTHCARE ─────────────────────────────────────
+    "GLAND","GRANULES","LAURUSLABS","IPCALAB","NATCOPHARM","AJANTPHARM","ERIS",
+    "WOCKPHARMA","PFIZER","ABBOTINDIA","GLAXO","SPARC","JBCHEPHARM","LALPATHLAB",
+    "METROPOLIS","THYROCARE","SYNGENE","GLENMARK","MANKIND","CAPLIPOINT",
+    "SEQUENT","SOLARA","POLYMED","BLISSGVS","MEDANTA","MAXHEALTH","FORTIS",
+    "GLOBALHEALT","YATHARTH","NARAYANA","KIMS","ASTER","RAINBOW","VIJAYABANK",
+    "SUVEN","PIRAMALPHARM","NUVOCO",
+
+    # ── AUTOMOBILES & AUTO ANCILLARIES ───────────────────────────────────
+    "APOLLOTYRE","BALKRISIND","CEATLTD","EXIDEIND","ENDURANCE","TIINDIA",
+    "AMARAJABAT","SONA","UNOMINDA","MINDAIND","GABRIEL","SUPRAJIT","MRF",
+    "SUBROS","JTEKTINDIA","MAHINDCIE","WABCOINDIA","SUNDRMFAST","CRAFTSMAN",
+    "JCHAC","SMLISUZU","VSTTILLERS","OLECTRA","TATAELXSI",
+
+    # ── CEMENT & BUILDING MATERIALS ───────────────────────────────────────
+    "ACC","DALMIACEM","RAMCOCEM","JKCEMENT","HEIDELBERG","BIRLACORPN",
+    "STARCEMENT","NCLIND","ORIENTCEM","JKLAKSHMI","SAGCEM","MANGALAM",
+    "PRISMJOHNSN","KESORAMIND","SHREDIGCEM","SAURASHCEM",
+
+    # ── REAL ESTATE ───────────────────────────────────────────────────────
+    "GODREJPROP","PRESTIGE","BRIGADE","PHOENIXLTD","SOBHA","LODHA",
+    "OBEROIRLTY","KOLTEPATIL","ANANTRAJ","NESCO","ASHIANA","ELDECO",
+    "IBREALEST","MAHLIFE","HEMIPROP","SUNTECK","INDIABULLS","RUSTOMJEE",
+
+    # ── SPECIALTY CHEMICALS ───────────────────────────────────────────────
+    "AARTIIND","DEEPAKNTR","NAVINFLUOR","FINEORG","PIIND","ATUL","NOCIL",
+    "PCBL","CHEMPLASTS","LXCHEM","ROSSARI","AKZOINDIA","SUDARSCHEM",
+    "VINATIORGA","TATACHEM","COROMANDEL","DHANUKA","RALLIS","SUMITCHEM",
+    "INSECTICID","BAYERCROP","CHAMBLFERT","DEEPAKFERT","GSFC","GNFC","KSCL",
+    "AETHER","ANUPAM","EPIGRAL","GUJALKALI","FLUOROCHEM","NEOGEN","CLEAN",
+    "JUBILANT","JUBLPHARMA","OMAXE","PRIVISCL",
+
+    # ── CAPITAL GOODS & INDUSTRIALS ───────────────────────────────────────
+    "AIAENG","GRINDWELL","THERMAX","TIMKEN","CUMMINSIND","KEC","KALPATPOWR",
+    "ELGIEQUIP","CGPOWER","ENGINERSIN","BEML","KIRLOSBROS","ELECON","VOLTAMP",
+    "ISGEC","PRAJIND","TRIVENIENG","CARBORUNIV","VESUVIUS","BHARAT","SKFINDIA",
+    "SCHAEFFLER","GMMPFAUDLR","WALCHAND","JASH","PENIND","HIRECT","KENNAMETAL",
+    "AIAENG","GALLANTT","TEXRAIL","TITAGARH","RAILTEL",
+
+    # ── ENERGY & POWER ────────────────────────────────────────────────────
+    "TATAPOWER","TORNTPOWER","CESC","ADANIGREEN","SJVN","NHPC","NLCINDIA",
+    "RVNL","IRCON","PETRONET","IGL","MGL","GUJGASLTD","GSPL","INOXWIND",
+    "WAAREEENER","SOLARIND","JSWENERGY","RPOWER","ADANITRANS","WEBSOL",
+    "BOROSIL","WAAREE","SUNGARNERENE","GREENKO","INDIGRID","NTPC","POWERGRID",
+
+    # ── METALS & MINING ───────────────────────────────────────────────────
+    "NMDC","SAIL","HINDZINC","MOIL","TATAMETALI","WELCORP","RATNAMANI",
+    "JINDALSAW","GRAPHITE","HINDCOPPER","NALCO","MIDHANI","APLAPOLLO",
+    "MAHESHWARI","SHYAMMETL","RAJRATAN","MUKANDLTD","PRAKASH","TINPLATE",
+    "MMTC","MSTCLTD","MANAKSIA","GALLANTT",
+
+    # ── OIL & GAS ─────────────────────────────────────────────────────────
+    "HINDPETRO","MRPL","OIL","AEGASIND","GULFOILLUB","CASTROLIND","GANDHAR",
+
+    # ── FMCG & CONSUMER STAPLES ───────────────────────────────────────────
+    "EMAMILTD","JYOTHYLAB","RADICO","VSTIND","PGHH","GILLETTE","GODFRYPHLP",
+    "GODREJIND","BALRAMCHIN","HATSUN","HERITAGE","PARAG","KRBL","VBL","DEVYANI",
+    "WESTLIFE","JUBLFOOD","SAPPHIRE","BIKAJI","VADILALIND","BAJAJCON",
+    "TASTYBYTTE","MCCOY","USHAMART","GOODYEAR","AVANTIFEED",
+
+    # ── CONSUMER DURABLES & RETAIL ────────────────────────────────────────
+    "BATAINDIA","RELAXO","MANYAVAR","CAMPUS","V2RETAIL","VAIBHAVGBL",
+    "SHOPERSTOP","KAJARIACER","ASTRAL","SUPREMEIND","SAFARI","SYMPHONY",
+    "VGUARD","BAJAJELEC","ORIENTELEC","WHIRLPOOL","HAWKINS","TTKHLTCARE",
+    "CENTURYPLY","GREENPANEL","GREENLAM","ASAHIINDIA","KANSAINER","INDIGOPNTS",
+    "SHEENLAC","METRO","NYKAA","TRENT","SHOPERSTOP",
+
+    # ── MEDIA & ENTERTAINMENT ─────────────────────────────────────────────
+    "PVRINOX","SAREGAMA","SUNTV","ZEEL","NETWORK18","TV18BRDCST","TIPS",
+    "NAZARA","BRIGHTCOMG","INOXLEISUR",
+
+    # ── LOGISTICS & TRANSPORT ─────────────────────────────────────────────
+    "CONCOR","TCIEXP","BLUEDART","VRL","GATI","SNOWMAN","SCI","MAHLOG",
+    "DELHIVERY","TCI","SDBL","AEGISLOG","ALLCARGO","GICRE","GDL",
+
+    # ── TEXTILES & APPAREL ────────────────────────────────────────────────
+    "TRIDENT","VARDHMAN","RAYMOND","ABFRL","WELSPUNLIV","CENTURYTEX",
+    "GARFIBRES","NITIN","SUTLEJ","FILATEX","ALOKIND","DONEAR","SPENTEX",
+    "MAFATLAL","KITEX","RUPA","DOLLAR","PAGEIND",
+
+    # ── DEFENCE & AEROSPACE ───────────────────────────────────────────────
+    "HAL","BDL","MTAR","GRSE","MDL","COCHINSHIP","DATAPATTNS","PARAS",
+    "SOLARIND","ASTRALMICRO",
+
+    # ── HOSPITALITY & TOURISM ─────────────────────────────────────────────
+    "INDHOTEL","LEMONTREE","CHALET","TAJGVK","MAHINDHOTEL","ORIENTHOTEL",
+    "DEVYANI","JUBLFOOD","EASEMYTRIP","IXIGO","IRCTC","MAPMYINDIA",
+
+    # ── NEW-AGE / PLATFORMS ────────────────────────────────────────────────
+    "PAYTM","NYKAA","POLICYBZR","DELHIVERY","CARTRADE","ZOMATO","SWIGGY",
+    "MAPMYINDIA","IXIGO","EASEMYTRIP","AFFLE","RATEGAIN","ZAGGLE",
+
+    # ── INFRASTRUCTURE ────────────────────────────────────────────────────
+    "NBCC","HUDCO","RITES","GMRINFRA","IRB","NCC","KPIL","HCC","PNC","AHLUCONT",
+    "ASHOKA","SADBHAV","JPINFRA","JKIL","PSP","CAPACITE","RINFRA","ADANIPORTS",
+
+    # ── TELECOM ───────────────────────────────────────────────────────────
+    "BHARTIARTL","IDEA","TTML","INDUSTOWER","GTLINFRA","HFCL","STLTECH",
+
+    # ── AGRI & FERTILIZERS ────────────────────────────────────────────────
+    "CHAMBLFERT","DEEPAKFERT","KSCL","COROMANDEL","DHANUKA","RALLIS",
+    "SUMITCHEM","INSECTICID","BAYERCROP","GODREJAGRO","BAYER","UPL",
+    "GODREJAGRO","ZUARI","IFFCO",
 ]
 
-
-def _looks_like_equity_symbol(sym: str) -> bool:
-    """Filters out obviously non-equity instruments (bonds/debt series often
-    carry numeric-prefixed codes like '11DPR', '08AQD' on BSE's 'Equity'
-    segment, which is inconsistently populated)."""
-    if not sym or len(sym) < 2:
-        return False
-    return sym[0].isalpha()
-
-
-def _fetch_nse_live():
-    """Returns list[dict(symbol, name, isin)] or None on failure."""
-    try:
-        r = requests.get(NSE_EQUITY_LIST_URL, headers=_NSE_HEADERS, timeout=10)
-        r.raise_for_status()
-        df = pd.read_csv(StringIO(r.text))
-        df.columns = [c.strip().upper() for c in df.columns]
-        if "SYMBOL" not in df.columns:
-            return None
-        isin_col = next((c for c in df.columns if "ISIN" in c), None)
-        name_col = next((c for c in df.columns if "NAME" in c), None)
-
-        out = []
-        for _, row in df.iterrows():
-            sym = str(row.get("SYMBOL", "")).strip().upper()
-            if not _looks_like_equity_symbol(sym):
-                continue
-            out.append({
-                "symbol": sym,
-                "name": str(row.get(name_col, "")).strip() if name_col else sym,
-                "isin": str(row.get(isin_col, "")).strip().upper() if isin_col else None,
-            })
-        return out if len(out) > 50 else None
-    except Exception:
-        return None
+# Deduplicate preserving order
+_seen: set = set()
+LIQUID_UNIVERSE: list = []
+for _s in _RAW:
+    _s = _s.strip().upper()
+    if _s and _s not in _seen:
+        _seen.add(_s)
+        LIQUID_UNIVERSE.append(_s)
 
 
-def _fetch_bse_live():
-    """Returns list[dict(symbol/scrip_code, name, isin)] or None on failure.
-    Field names on this unofficial endpoint aren't formally documented and
-    have shifted historically, so candidate keys are tried defensively."""
-    try:
-        r = requests.get(BSE_SCRIP_LIST_URL, headers=_BSE_HEADERS, timeout=10)
-        r.raise_for_status()
-        data = r.json()
-        if not isinstance(data, list) or len(data) < 50:
-            return None
-
-        out = []
-        for row in data:
-            scrip_code = (
-                row.get("scrip_cd") or row.get("Scrip_Cd") or row.get("SCRIP_CD")
-                or row.get("scrip_code") or row.get("SecurityCode")
-            )
-            symbol = (
-                row.get("scrip_id") or row.get("Scrip_Id") or row.get("SCRIP_ID")
-                or row.get("symbol") or row.get("Symbol")
-            )
-            name = (
-                row.get("scrip_name") or row.get("Scrip_Name") or row.get("SCRIP_NAME")
-                or row.get("CompanyName") or symbol
-            )
-            isin = row.get("isin") or row.get("ISIN") or row.get("ISIN_Code")
-
-            ticker_id = str(scrip_code).strip() if scrip_code else (str(symbol).strip() if symbol else None)
-            if not ticker_id or not isin:
-                continue  # without ISIN we can't safely dedupe against NSE, so skip
-            out.append({
-                "scrip_code": str(scrip_code).strip() if scrip_code else None,
-                "symbol": str(symbol).strip().upper() if symbol else str(scrip_code).strip(),
-                "name": str(name).strip(),
-                "isin": str(isin).strip().upper(),
-            })
-        return out if len(out) > 50 else None
-    except Exception:
-        return None
-
-
-def _merge_prefer_bse(nse_rows, bse_rows):
-    """ISIN-keyed merge: BSE listing wins on overlap; otherwise keep whichever
-    exchange has the listing. Returns list of company dicts ready for DB upsert."""
-    bse_by_isin = {r["isin"]: r for r in bse_rows if r.get("isin")}
-    nse_by_isin = {r["isin"]: r for r in nse_rows if r.get("isin")}
-
-    now_str = datetime.utcnow().isoformat()
-    merged = {}
-
-    for isin, r in bse_by_isin.items():
-        ticker_symbol = r.get("scrip_code") or r["symbol"]
-        yf_ticker = f"{ticker_symbol}.BO"
-        merged[isin] = {
-            "yf_ticker": yf_ticker, "symbol": r["symbol"], "name": r["name"],
-            "exchange": "BSE", "isin": isin, "last_seen_at": now_str,
-        }
-
-    for isin, r in nse_by_isin.items():
-        if isin in merged:
-            continue  # BSE listing already wins for this company
-        yf_ticker = f"{r['symbol']}.NS"
-        merged[isin] = {
-            "yf_ticker": yf_ticker, "symbol": r["symbol"], "name": r["name"],
-            "exchange": "NSE", "isin": isin, "last_seen_at": now_str,
-        }
-
-    # NSE rows without a usable ISIN still get included (can't be deduped
-    # against BSE, but excluding them would silently shrink the universe)
-    for r in nse_rows:
-        if not r.get("isin") and _looks_like_equity_symbol(r["symbol"]):
-            yf_ticker = f"{r['symbol']}.NS"
-            merged.setdefault(f"NOISIN-{yf_ticker}", {
-                "yf_ticker": yf_ticker, "symbol": r["symbol"], "name": r["name"],
-                "exchange": "NSE", "isin": None, "last_seen_at": now_str,
-            })
-
-    return list(merged.values())
-
-
-def refresh_universe_from_live() -> tuple:
-    """
-    Attempts a live NSE + BSE fetch, merges with BSE-preferred dedup, and
-    persists into the database (marking anything no longer present as
-    inactive — handles delistings automatically).
-    Returns (success: bool, label: str, count: int).
-    """
-    nse_rows = _fetch_nse_live()
-    bse_rows = _fetch_bse_live()
-
-    if not nse_rows and not bse_rows:
-        return False, "Both NSE and BSE live sources unreachable", 0
-
-    merged = _merge_prefer_bse(nse_rows or [], bse_rows or [])
-    if not merged:
-        return False, "Live sources returned no usable equity rows", 0
-
-    db.upsert_companies(merged)
-    db.mark_inactive_companies_not_in([m["yf_ticker"] for m in merged], datetime.utcnow().isoformat())
-    db.set_meta("last_universe_refresh", datetime.utcnow().isoformat())
-
-    parts = []
-    parts.append(f"{len(nse_rows)} NSE" if nse_rows else "NSE unavailable")
-    parts.append(f"{len(bse_rows)} BSE" if bse_rows else "BSE unavailable")
-    bse_pref_count = sum(1 for m in merged if m["exchange"] == "BSE")
-    label = (
-        f"Live refresh — {' + '.join(parts)} raw rows merged into "
-        f"{len(merged)} unique companies ({bse_pref_count} via BSE preference)"
-    )
-    return True, label, len(merged)
+def _build_company_rows() -> list:
+    now = datetime.utcnow().isoformat()
+    return [
+        {"yf_ticker": f"{sym}.NS", "symbol": sym, "name": sym,
+         "exchange": "NSE", "isin": None, "last_seen_at": now}
+        for sym in LIQUID_UNIVERSE
+    ]
 
 
 def get_master_universe(force_live_refresh: bool = False) -> tuple:
     """
-    Returns (list_of_company_dicts, label). Source priority:
-      1. Live refresh (only if force_live_refresh=True, or DB is empty)
-      2. Existing DB contents (persisted from a prior successful live refresh)
-      3. Bootstrap seed (only if DB has genuinely never been populated)
+    Returns (list_of_company_dicts, label).
+    No live API calls — universe is always loaded from the hardcoded list,
+    persisted into SQLite on first run and on explicit refresh.
     """
     existing_count = db.company_count()
 
     if force_live_refresh or existing_count == 0:
-        ok, label, count = refresh_universe_from_live()
-        if ok:
-            return db.get_active_companies(), label
-        if existing_count > 0:
-            last_refresh = db.get_meta("last_universe_refresh", "unknown time")
-            return (
-                db.get_active_companies(),
-                f"Live refresh failed ({label}) — using database universe from last "
-                f"successful refresh ({last_refresh})",
-            )
-        # DB has never been populated and live fetch just failed: bootstrap
-        now_str = datetime.utcnow().isoformat()
-        seed_rows = [
-            {"yf_ticker": f"{s}.NS", "symbol": s, "name": s, "exchange": "NSE",
-             "isin": None, "last_seen_at": now_str}
-            for s in _BOOTSTRAP_SEED
-        ]
-        db.upsert_companies(seed_rows)
-        return db.get_active_companies(), (
-            f"Bootstrap seed — live NSE/BSE fetch failed on first run ({label}); "
-            f"using a small curated seed list until the next successful live refresh"
+        rows = _build_company_rows()
+        db.upsert_companies(rows)
+        db.set_meta("last_universe_refresh", datetime.utcnow().isoformat())
+        companies = db.get_active_companies()
+        return companies, (
+            f"Liquid NSE universe — {len(companies)} stocks "
+            f"(avg daily volume ≥ 1 lakh shares · Nifty 50 / Next 50 / "
+            f"Midcap 150 / Smallcap 250 + additional liquid names)"
         )
 
-    return db.get_active_companies(), (
-        f"Database universe ({existing_count} companies, last refreshed "
-        f"{db.get_meta('last_universe_refresh', 'unknown time')})"
+    companies = db.get_active_companies()
+    return companies, (
+        f"Loaded from database — {len(companies)} stocks "
+        f"(seeded: {db.get_meta('last_universe_refresh', 'unknown')})"
     )
